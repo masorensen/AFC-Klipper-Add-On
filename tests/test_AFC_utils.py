@@ -745,6 +745,17 @@ class TestAFCMoonraker:
         result = mr.get_afc_stats()
         assert result is None
 
+    def test_get_afc_stats_missing_namespace_is_not_a_console_error(self):
+        # A fresh install has no afc_stats namespace yet, and Moonraker answers 404.
+        from urllib.error import HTTPError
+        mr = self._make_moonraker()
+        with patch("extras.AFC_utils.urlopen",
+                   side_effect=HTTPError(None, 404, "Namespace afc_stats not found", {}, None)):
+            result = mr.get_afc_stats()
+        assert result is None
+        error_msgs = [m for lvl, m in mr.logger.messages if lvl == "error"]
+        assert error_msgs == []
+
     def test_get_afc_stats_returns_cached_after_first_call(self):
         mr = self._make_moonraker()
         payload = {"value": {"toolchange_count": {"total": 10}}}

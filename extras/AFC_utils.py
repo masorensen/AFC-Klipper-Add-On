@@ -857,7 +857,10 @@ class AFC_moonraker:
         # Cache results to keep queries to moonraker down
         if (self.afc_stats is None
             or refetch_data):
-            resp = self._get_results(urljoin(self.database_url, f"?namespace={self.afc_stats_key}"))
+            # A fresh install has no afc_stats namespace until the first stat is written, and
+            # Moonraker answers 404. That is "no stats yet", not an error for the console.
+            resp = self._get_results(urljoin(self.database_url, f"?namespace={self.afc_stats_key}"),
+                                     missing_ok=True)
             if resp is not None:
                 self.afc_stats = resp
             else:
