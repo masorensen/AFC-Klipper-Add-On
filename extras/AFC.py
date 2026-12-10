@@ -1788,6 +1788,13 @@ class afc:
             # Lookup extruder and hub objects associated with the lane.
             cur_hub = cur_lane.hub_obj
 
+            # A unit can first clear this lane's own filament out of a shared path.
+            if (cur_hub.state
+                and not cur_lane.is_direct_hub()
+                and hasattr(cur_lane.unit_obj, "unit_clear_hub")):
+                if not cur_lane.unit_obj.unit_clear_hub(cur_lane, gcmd=gcmd):
+                    return False
+
             # Check if the lane is in a state ready to load and hub is clear.
             if cur_lane.load_state and (not cur_hub.state or cur_lane.is_direct_hub()):
 

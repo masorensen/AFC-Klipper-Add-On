@@ -156,6 +156,7 @@ ST_EXTRUDE_ERR8 = 0x0C
 ST_EXTRUDE_ERR10 = 0x0D
 ST_RETRUDE_DONE = 0x12  # treated as "retrude finished" by the stock firmware's recovery path
 ST_RETRUDE_ERR2 = 0x13
+ST_RETRUDE_BLOCKED = 0x19  # seen when the extruder gears held the filament the box pulled
 ST_RETRUDE_ERR7 = 0x1A
 ST_UPDATE_STATE = 0x30  # informational, not an error
 
@@ -170,6 +171,7 @@ STATUS_NAMES = {
     ST_EXTRUDE_ERR10: "EXTRUDE_ERR10",
     ST_RETRUDE_DONE: "RETRUDE_DONE",
     ST_RETRUDE_ERR2: "RETRUDE_ERR2",
+    ST_RETRUDE_BLOCKED: "RETRUDE_BLOCKED",
     ST_RETRUDE_ERR7: "RETRUDE_ERR7",
     ST_UPDATE_STATE: "UPDATE_STATE",
 }
@@ -2927,6 +2929,42 @@ class afcCFS(afcUnit):
             self.afc.save_vars()
         except Exception as e:
             self.logger.warning(f"CFS {lane.name}: could not record tool state: {e}")
+
+    def unit_clear_hub(self, cur_lane: AFCLane, *, gcmd: AFCGcmd) -> bool:
+        """
+        Clear this lane's own filament out of the shared tube before it loads. Filament left
+        there by the stock firmware or an interrupted move makes the virtual hub read occupied,
+        which stops every load. Filament short of the toolhead sensor is reeled back; filament
+        at the toolhead gets a full unload. Any other lane in the tube, or a lane loaded in the
+        toolhead, is left for AFC's hub check.
+
+        :param cur_lane: lane about to load
+        :param gcmd: command context the unload and failures are run through
+        :return bool: False if clearing failed and the failure was reported
+        """
+        in_tube = [lane for lane in self.lanes.values() if lane.raw_load_state]
+        if (in_tube != [cur_lane]
+            or any(lane.tool_loaded for lane in self.lanes.values())):
+            return True
+        self.wait_for_tag_reads()
+        if (not self.online
+            and not self.connect()):
+            self._lane_fail(cur_lane, f'box is offline ({self.transport.last_error or "no reply"})',
+                            gcmd=gcmd)
+            return False
+        if self._toolhead_sensor(cur_lane):
+            self.logger.info(f"CFS {cur_lane.name}: filament is at the toolhead but not loaded, "
+                             "unloading it before the load")
+            return self._tool_unload(cur_lane, gcmd=gcmd)
+        self.logger.info(f"CFS {cur_lane.name}: filament is in the shared tube, reeling it back "
+                         "before the load")
+        ok, detail = self.reel_back(cur_lane)
+        self.logger.info(f"CFS {cur_lane.name}: reel-back {detail}")
+        if not ok:
+            self._lane_fail(cur_lane, f"filament in the shared tube did not reel back: {detail}",
+                            gcmd=gcmd)
+            return False
+        return True
 
     cmd_AFC_CFS_EJECT_help = "Reel a CFS lane's filament back into the box (box motors only)"
 
