@@ -1206,6 +1206,24 @@ class afc:
         # Put CAM back to lane if it is loaded to the toolhead
         self.function.select_loaded_lane(gcmd=gcmd)
 
+    def _safe_loc_y(self) -> Optional[float]:
+        """
+        The `safe_loc_y` set in the park or poop macro variables: the Y to pass through before
+        moving in X, so the toolhead clears a purge chute.
+
+        :return Optional[float]: the safe Y, or None if neither macro sets one
+        """
+        for name in ("gcode_macro _AFC_PARK_VARS", "gcode_macro _AFC_POOP_VARS"):
+            macro = self.printer.lookup_object(name, None)
+            value = None if macro is None else macro.variables.get("safe_loc_y")
+            if value is None:
+                continue
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                self.logger.warning(f"{name}: safe_loc_y {value!r} is not a number, ignored")
+        return None
+
     def _get_resume_speed(self):
         """
         Common function for return resume speed
@@ -1346,7 +1364,14 @@ class afc:
         if move_z_first:
             newpos[2] = self.move_z_pos(self.last_gcode_position[2] + self.z_hop, "restore_pos")
 
-        # Move to previous x,y location
+        # Move to previous x,y location. With a safe Y, go through it the way the park and
+        # poop macros do, so the toolhead enters and leaves a purge chute along Y only.
+        safe_y = self._safe_loc_y()
+        if safe_y is not None:
+            newpos[1] = safe_y
+            self.gcode_move.move_with_transform(newpos, self._get_resume_speed())
+            newpos[0] = self.last_gcode_position[0]
+            self.gcode_move.move_with_transform(newpos, self._get_resume_speed())
         newpos[:2] = self.last_gcode_position[:2]
         self.gcode_move.move_with_transform(newpos, self._get_resume_speed() )
         self.function.log_toolhead_pos("Resume prev xy: ")

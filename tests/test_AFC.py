@@ -3276,6 +3276,53 @@ def _make_afc_for_save_pos():
     return obj
 
 
+
+def _make_afc_for_chute_restore(safe_loc_y=None):
+    """An afc whose toolhead is parked in the chute, with a saved position in front of it."""
+    obj = _make_afc_for_restore_pos()
+    obj.last_gcode_position = [60.0, 100.0, 5.0, 0.0]
+    obj.gcode_move.last_position = [148.0, 225.3, 30.0, 0.0]
+    moves = []
+    obj.gcode_move.move_with_transform = MagicMock(
+        side_effect=lambda pos, speed: moves.append(tuple(pos[:2])))
+    if safe_loc_y is not None:
+        obj.printer._objects["gcode_macro _AFC_PARK_VARS"] = MagicMock(
+            variables={"safe_loc_y": safe_loc_y})
+    return obj, moves
+
+class TestRestorePosSafeY:
+    def test_leaves_the_chute_along_y_before_moving_x(self):
+        obj, moves = _make_afc_for_chute_restore(safe_loc_y=212)
+
+        obj.restore_pos()
+
+        # The last move lowers Z at the restored X,Y
+        assert moves == [(148.0, 212.0), (60.0, 212.0), (60.0, 100.0), (60.0, 100.0)]
+
+    def test_enters_the_chute_along_y_after_moving_x(self):
+        obj, moves = _make_afc_for_chute_restore(safe_loc_y=212)
+        obj.gcode_move.last_position = [60.0, 100.0, 30.0, 0.0]
+        obj.last_gcode_position = [148.0, 225.3, 30.0, 0.0]
+
+        obj.restore_pos()
+
+        assert moves == [(60.0, 212.0), (148.0, 212.0), (148.0, 225.3), (148.0, 225.3)]
+
+    def test_without_safe_y_moves_straight(self):
+        obj, moves = _make_afc_for_chute_restore()
+
+        obj.restore_pos()
+
+        assert moves == [(60.0, 100.0), (60.0, 100.0)]
+
+    def test_safe_y_that_is_not_a_number_is_ignored(self):
+        obj, moves = _make_afc_for_chute_restore(safe_loc_y="front")
+
+        obj.restore_pos()
+
+        assert moves == [(60.0, 100.0), (60.0, 100.0)]
+
+
 class TestSavePos:
     def test_saves_position_with_full_precision_when_not_in_toolchange_error_or_paused(self):
         """Happy path: not in a toolchange, no error, not paused, position not already
