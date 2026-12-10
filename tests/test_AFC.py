@@ -5469,6 +5469,61 @@ class TestToolLoadFailureState:
         assert afc.current_state == State.IDLE
 
 
+
+class TestToolLoadUnitClearHub:
+    """TOOL_LOAD lets the lane's unit clear its own filament from an occupied hub."""
+
+    def _make(self):
+        afc, lane, _ = TestToolLoadDisplayStatusLifecycle()._make()
+        lane.is_direct_hub = MagicMock(return_value=False)
+        lane.hub_obj.state = True
+        afc.load_sequence = MagicMock(return_value=True)
+        afc.error = MagicMock()
+        return afc, lane
+
+    def test_cleared_hub_loads(self):
+        gcmd = MagicMock()
+        afc, lane = self._make()
+
+        def clear(cur_lane, gcmd):
+            cur_lane.hub_obj.state = False
+            return True
+        lane.unit_obj.unit_clear_hub = MagicMock(side_effect=clear)
+
+        assert afc.TOOL_LOAD(lane, gcmd=gcmd)
+
+        lane.unit_obj.unit_clear_hub.assert_called_once_with(lane, gcmd=gcmd)
+        afc.load_sequence.assert_called_once()
+
+    def test_failed_clear_stops_the_load(self):
+        afc, lane = self._make()
+        lane.unit_obj.unit_clear_hub = MagicMock(return_value=False)
+
+        assert not afc.TOOL_LOAD(lane, gcmd=MagicMock())
+
+        afc.load_sequence.assert_not_called()
+        afc.error.handle_lane_failure.assert_not_called()
+
+    def test_hub_still_occupied_reports_hub_not_clear(self):
+        afc, lane = self._make()
+        lane.unit_obj.unit_clear_hub = MagicMock(return_value=True)
+
+        assert not afc.TOOL_LOAD(lane, gcmd=MagicMock())
+
+        afc.load_sequence.assert_not_called()
+        message = afc.error.handle_lane_failure.call_args[0][1]
+        assert message.startswith("Hub not clear")
+
+    def test_clear_hub_hook_skipped_when_hub_is_clear(self):
+        afc, lane = self._make()
+        lane.hub_obj.state = False
+        lane.unit_obj.unit_clear_hub = MagicMock(return_value=True)
+
+        assert afc.TOOL_LOAD(lane, gcmd=MagicMock())
+
+        lane.unit_obj.unit_clear_hub.assert_not_called()
+
+
 class TestToolUnloadFailureState:
     """TOOL_UNLOAD leaves UNLOADING when unload_sequence fails without pausing."""
 

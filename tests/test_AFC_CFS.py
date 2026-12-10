@@ -4473,6 +4473,70 @@ class TestAfcCFSCmdEject:
         assert str(e.value) == "CFS lane1: eject did not finish cleanly: box answered RETRUDE_ERR7"
 
 
+
+class TestAfcCFSUnitClearHub:
+    @staticmethod
+    def stranded(lanes=(1, 2), toolhead=False):
+        unit, made = ready_unit(lanes=lanes)
+        for lane in made:
+            lane._load_state = False
+            lane.tool_loaded = False
+            lane.get_toolhead_pre_sensor_state = lambda: toolhead
+        made[0]._load_state = True
+        unit.reel_back = Recorder(result=(True, "reeled back"))
+        unit._tool_unload = Recorder(result=True)
+        unit._lane_fail = Recorder()
+        return unit, made
+
+    def test_own_filament_short_of_toolhead_is_reeled_back(self):
+        unit, (lane, _) = self.stranded()
+        assert unit.unit_clear_hub(lane, gcmd=gcmd()) is True
+        assert unit.reel_back.calls == [((lane,), {})]
+        assert not unit._tool_unload.called
+
+    def test_own_filament_at_toolhead_gets_full_unload(self):
+        unit, (lane, _) = self.stranded(toolhead=True)
+        cmd = gcmd()
+        assert unit.unit_clear_hub(lane, gcmd=cmd) is True
+        assert unit._tool_unload.calls == [((lane,), {"gcmd": cmd})]
+        assert not unit.reel_back.called
+
+    def test_failed_unload_stops_the_load(self):
+        unit, (lane, _) = self.stranded(toolhead=True)
+        unit._tool_unload = Recorder(result=False)
+        assert unit.unit_clear_hub(lane, gcmd=gcmd()) is False
+
+    def test_failed_reel_back_is_reported(self):
+        unit, (lane, _) = self.stranded()
+        unit.reel_back = Recorder(result=(False, "box did not confirm"))
+        assert unit.unit_clear_hub(lane, gcmd=gcmd()) is False
+        assert unit._lane_fail.calls[0][0] == (
+            lane, "filament in the shared tube did not reel back: box did not confirm")
+
+    def test_other_lane_in_tube_is_left_alone(self):
+        unit, (stuck, other) = self.stranded()
+        assert unit.unit_clear_hub(other, gcmd=gcmd()) is True
+        assert not unit.reel_back.called
+        assert not unit._tool_unload.called
+
+    def test_loaded_lane_is_left_alone(self):
+        unit, (lane, _) = self.stranded()
+        lane.tool_loaded = True
+        assert unit.unit_clear_hub(lane, gcmd=gcmd()) is True
+        assert not unit.reel_back.called
+
+    def test_offline_box_is_reported(self):
+        unit, (lane, _) = self.stranded()
+        unit.online = False
+        unit.connect = Recorder(result=False)
+        assert unit.unit_clear_hub(lane, gcmd=gcmd()) is False
+        assert unit._lane_fail.called
+        assert not unit.reel_back.called
+
+    def test_retrude_blocked_has_a_name(self):
+        assert P.STATUS_NAMES[0x19] == "RETRUDE_BLOCKED"
+
+
 # RFID tag reads
 
 def rfid_unit(values=None, lanes=(1,), printer=None, name="CFS_1"):
