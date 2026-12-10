@@ -4289,6 +4289,22 @@ class TestAfcCFSCmdToolUnload:
         assert msgs(unit) == [("debug", "CFS lane1: unload reeled back in 12.4s")]
         assert unit._operation_depth == 0
 
+    def test_unload_reads_a_tag_dropped_while_loaded(self):
+        unit, lane = self._unit()
+        unit.queue_tag_read = Recorder()
+        unit._rfid_after_unload.add(lane.name)
+        lane._load_state = True
+        assert unit._tool_unload(lane, gcmd=gcmd())
+        assert unit.queue_tag_read.calls == [((lane, unit.rfid_insert_delay), {})]
+        assert unit._rfid_after_unload == set()
+
+    def test_unload_reads_no_tag_unless_one_was_dropped(self):
+        unit, lane = self._unit()
+        unit.queue_tag_read = Recorder()
+        lane._load_state = True
+        assert unit._tool_unload(lane, gcmd=gcmd())
+        assert not unit.queue_tag_read.called
+
     def test_runout_unload_and_eject_do_not_retract(self):
         unit, lane = self._unit()
         unit._runout_swapping.add(lane.name)
@@ -4652,9 +4668,11 @@ class TestAfcCFSOnFilamentRemove:
     def test_forgets_the_tag_and_queued_read(self):
         unit, (lane1, lane2) = rfid_unit(lanes=(1, 2))
         unit._rfid_queue = {"lane1": 5.0, "lane2": 6.0}
+        unit._rfid_after_unload = {"lane1", "lane2"}
         unit.lane_tags = {"lane1": tag(), "lane2": None}
         unit.on_filament_remove(lane1, gcmd=gcmd())
         assert (unit._rfid_queue, unit.lane_tags) == ({"lane2": 6.0}, {"lane2": None})
+        assert unit._rfid_after_unload == {"lane2"}
 
     def test_nothing_known(self):
         unit, (lane,) = rfid_unit()
@@ -4846,6 +4864,7 @@ class TestAfcCFSRfidTick:
         unit._rfid_tick(1000.0)
         assert unit._rfid_queue == {}
         assert not unit.read_tag.called
+        assert unit._rfid_after_unload == ({"lane1"} if setup == "loaded" else set())
 
     def test_retried_later_when_busy(self):
         unit, _ = self._unit()
