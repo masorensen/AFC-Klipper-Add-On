@@ -1463,6 +1463,8 @@ class afcCFS(afcUnit):
         # RFID: last tag read per lane, lanes waiting for a read, read in progress
         self.lane_tags: Dict[str, Optional[Dict[str, Any]]] = {}
         self._rfid_queue: Dict[str, float] = {}
+        # Lanes whose queued read was dropped because they were loaded: read after the unload
+        self._rfid_after_unload: Set[str] = set()
         self._rfid_timer = None
         self._rfid_busy = False
         self._rfid_startup_queued = False
@@ -2907,6 +2909,9 @@ class afcCFS(afcUnit):
             return False
         lane._load_state = False         # reeled back past the merge
         self._mark_tool_state(lane, loaded=False, gcmd=gcmd)
+        if lane.name in self._rfid_after_unload:
+            self._rfid_after_unload.discard(lane.name)
+            self.queue_tag_read(lane, self.rfid_insert_delay)
         return True
 
     def _mark_tool_state(self, lane: AFCLane, loaded: bool, *, gcmd: AFCGcmd) -> None:
@@ -3059,6 +3064,7 @@ class afcCFS(afcUnit):
         """
         super().on_filament_remove(lane, gcmd=gcmd)
         self._rfid_queue.pop(lane.name, None)
+        self._rfid_after_unload.discard(lane.name)
         self.lane_tags.pop(lane.name, None)
 
     def _queue_startup_tag_reads(self) -> None:
@@ -3140,6 +3146,9 @@ class afcCFS(afcUnit):
         blocker = self.tag_read_blocker(lane)
         if blocker in BLOCKS_FOR_GOOD:
             self._rfid_queue.pop(name, None)
+            if blocker is TagReadBlocker.LOADED:
+                # The slot can't turn while loaded; read it once it is unloaded
+                self._rfid_after_unload.add(name)
         elif blocker is not None:
             # Try again later (after the print, once the box is free)
             self._rfid_queue[name] = eventtime + 10.0
