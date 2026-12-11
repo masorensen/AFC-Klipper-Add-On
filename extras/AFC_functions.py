@@ -159,7 +159,11 @@ class afcFunction:
         self.mcu      = None
         self.next_cmd_time = 0.
 
-        self.show_macros = True
+        # Klipper loads this object from [AFC]'s config, under the section name AFC_functions,
+        # so read show_macros from [AFC] itself. A hard True here made AFC_CALIBRATION,
+        # AFC_RESET, AFC_TEST_LANES and AFC_GET_TD_ONE_DATA ignore show_macros: False, and
+        # left gcode_macro sections in Klipper's config that no file holds.
+        self.show_macros = config.getsection('AFC').getboolean('show_macros', True)
         self.cutter_calibration_active: bool = False
         self.cutter_calibration_distance: float = 0.0
         self.cutter_calibration_margin: float = 10.0

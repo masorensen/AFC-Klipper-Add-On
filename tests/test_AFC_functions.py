@@ -76,6 +76,29 @@ def _make_real_func():
     return func
 
 
+# ── show_macros ──────────────────────────────────────────────────────────────
+
+def _functions_with(values):
+    from tests.conftest import MockAFC, MockConfig, MockPrinter
+
+    config = MockConfig(name="AFC_functions", printer=MockPrinter(afc=MockAFC()), values=values)
+    config.access_tracking = {}
+    return afcFunction(config), config
+
+
+class TestShowMacros:
+    def test_given_no_show_macros_when_loaded_then_its_macros_are_shown(self):
+        func, config = _functions_with({})
+        assert func.show_macros is True
+        assert config.fileconfig.has_section("gcode_macro AFC_RESET")
+
+    def test_given_show_macros_false_in_afc_when_loaded_then_no_macro_section_is_added(self):
+        func, config = _functions_with({"show_macros": False})
+        assert func.show_macros is False
+        for name in ("AFC_CALIBRATION", "AFC_RESET", "AFC_TEST_LANES", "AFC_GET_TD_ONE_DATA"):
+            assert not config.fileconfig.has_section(f"gcode_macro {name}")
+
+
 # ── round_floats ─────────────────────────────────────────────────────────────
 
 class TestRoundFloats:
