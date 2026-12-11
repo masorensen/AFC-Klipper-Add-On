@@ -750,6 +750,9 @@ class MockConfig:
     def get_name(self):
         return self._name
 
+    def getsection(self, section):
+        return MockConfig(name=section, printer=self._printer, values=self._values)
+
     def _require(self, option, default):
         """Raises like real Klipper's ConfigWrapper when `option` isn't set
         anywhere and the caller didn't pass a default; otherwise returns the
