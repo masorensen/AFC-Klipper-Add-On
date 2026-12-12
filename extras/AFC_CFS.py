@@ -14,7 +14,8 @@
 # The CFS is a closed box: it moves filament itself and reports its own
 # sensors over RS-485 (a CH340 USB adapter is built into its cable). Klipper
 # never drives a CFS motor directly. This unit:
-#   - owns the serial link to one box (non-blocking, reactor-driven),
+#   - owns the serial link to one box (non-blocking, reactor-driven), or sends
+#     through a [serial_485] object on a printer where the box shares its line,
 #   - polls the box and mirrors per-slot filament presence into AFC lanes,
 #   - runs tool load/unload for its lanes. Lanes are plain [AFC_lane]
 #     sections (unit: <name>:<1-4>); this unit sets their custom load/unload
@@ -996,6 +997,174 @@ class CFSTransport:
         return bool(self._mutex.test())
 
 
+class CFSSharedTransport(CFSTransport):
+    """
+    Request/response link to a CFS box on a line that a Klipper `[serial_485]` object owns.
+
+    Some printers put the CFS on the RS-485 line that also carries their closed-loop motors,
+    so one module must own the port and take every device's requests in turn. This link
+    hands each frame to that module and never opens the port itself.
+    """
+
+    # How long each probe of a busy box waits for its answer
+    PROBE_TIMEOUT = 1.0
+
+    def __init__(self, reactor: Any, line: Any, path: str, baud: int, logger: Any,
+                 name: str, debug: bool = False) -> None:
+        """
+        Set up the link over the shared line.
+
+        :param reactor: Klipper reactor
+        :param line: the `[serial_485]` object that owns the port
+        :param path: config section of the line, used in messages
+        :param baud: baud rate, which the line's own section sets
+        :param logger: AFC logger
+        :param name: name used in log messages
+        :param debug: log every frame
+        """
+        super().__init__(reactor, path, baud, logger, name, debug=debug)
+        self.line = line
+        self._busy_addr: Optional[int] = None
+
+    @property
+    def is_open(self) -> bool:
+        """
+        Whether the line's owner has the port open.
+
+        :return bool: True if open
+        """
+        return bool(self.line.is_connected())
+
+    def open(self) -> bool:
+        """
+        Nothing to open: the line's owner opens the port, on demand if need be.
+
+        :return bool: always True
+        """
+        return True
+
+    def close(self) -> None:
+        """
+        Leave the port to its owner and forget any request still unanswered.
+        """
+        self._outstanding = 0
+        self._busy_addr = None
+
+    def _exchange(self, addr: int, status: int, fn: int, data: bytes,
+                  timeout: float) -> Optional[Frame]:
+        """
+        Send one frame through the line and wait for the reply. The line adds the frame head
+        and CRC, checks the reply's CRC and matches it by address and function.
+
+        :param addr: box address
+        :param status: request status byte
+        :param fn: function code
+        :param data: payload bytes
+        :param timeout: seconds to wait for the reply
+        :return Optional[Frame]: the reply, or None when nothing answered in time
+        """
+        body = P.encode_frame(addr, status, fn, data)[1:-1]
+        raw = self.line.cmd_send_data_with_response(body, timeout, 1)
+        if raw is None:
+            return None
+        raw = bytes(raw)
+        return Frame(addr=raw[1], status=raw[3], fn=raw[4], data=raw[5:-1])
+
+    def request(self, addr: int, fn: int, data: bytes = b"",
+                status: int = P.REQ_STATUS_NORMAL, timeout: float = 1.0,
+                retries: int = 1, motor: bool = False,
+                quiet: bool = False) -> Optional[Frame]:
+        """
+        Send one request through the shared line and wait for the matching reply. The
+        parameters mean what they mean in `CFSTransport.request`.
+
+        The line is held for the whole wait, so the other devices on it wait as well.
+
+        :param addr: box address
+        :param fn: function code
+        :param data: payload bytes
+        :param status: request status byte
+        :param timeout: seconds to wait for each reply
+        :param retries: extra attempts after a timeout
+        :param motor: the box answers only when a motion ends
+        :param quiet: leave the frames out of the trace
+        :return Optional[Frame]: the reply, or None
+        """
+        with self._mutex:
+            for attempt in range(retries + 1):
+                if self._outstanding:
+                    self._wait_for_late_replies()
+                if self.debug:
+                    frame = P.encode_frame(addr, status, fn, data)
+                    self.logger.debug(f"{self.name}: TX {P.fn_name(fn)} {frame.hex()}")
+                if not quiet:
+                    self._trace("tx", fn=P.fn_name(fn), addr=addr, data=bytes(data).hex(),
+                                attempt=attempt + 1)
+                sent = self.reactor.monotonic()
+                try:
+                    result = self._exchange(addr, status, fn, data, timeout)
+                except Exception as e:
+                    # The line refused the request: shut down, closed, or held by an updater
+                    self.last_error = f"{self.path}: {e}"
+                    self._trace("tx_failed", fn=P.fn_name(fn), error=self.last_error)
+                    continue
+                self.tx_count += 1
+                self.last_error = None
+                if result is not None:
+                    self.rx_count += 1
+                    if self.debug:
+                        self.logger.debug(f"{self.name}: RX {P.fn_name(result.fn)} "
+                                          f"{result.status_name()} {result.data.hex()}")
+                    if not quiet:
+                        self._trace("rx", fn=P.fn_name(result.fn), addr=result.addr,
+                                    st=result.status_name(), data=result.data.hex(),
+                                    ms=round((self.reactor.monotonic() - sent) * 1000, 1))
+                    return result
+                self.timeouts += 1
+                if motor:
+                    self._outstanding += 1
+                    self._busy_addr = addr
+                self._trace("timeout", fn=P.fn_name(fn), addr=addr, data=bytes(data).hex(),
+                            attempt=attempt + 1, of=retries + 1, timeout_s=timeout)
+                if self.debug:
+                    self.logger.debug(f"{self.name}: timeout {P.fn_name(fn)} "
+                                      f"(attempt {attempt + 1}/{retries + 1})")
+            return None
+
+    def _wait_for_late_replies(self) -> None:
+        """
+        Wait until the box that left a motor command unanswered answers again, or
+        resync_timeout passes.
+
+        The line drops a reply that nobody waits for, so a late reply cannot be seen here.
+        A status query is sent until the box answers it. No motor command uses that function
+        code, so the late reply can never be taken as the query's answer.
+        """
+        waiting = self._outstanding
+        addr = self._busy_addr
+        start = self.reactor.monotonic()
+        done = False
+        if addr is not None:
+            for _ in range(int(-(-self.resync_timeout // self.PROBE_TIMEOUT))):
+                try:
+                    done = self._exchange(addr, P.REQ_STATUS_NORMAL, P.GET_BOX_STATE, b"",
+                                          self.PROBE_TIMEOUT) is not None
+                except Exception as e:
+                    self.last_error = f"{self.path}: {e}"
+                    break
+                if done:
+                    break
+        waited = round(self.reactor.monotonic() - start, 2)
+        if done:
+            self._trace("resync", waited_s=waited, late_replies=waiting)
+        else:
+            self._trace("resync_gave_up", waited_s=waited, still_outstanding=waiting)
+            self.logger.warning(f"{self.name}: box never answered {waiting} "
+                                f"request(s); continuing")
+        self._outstanding = 0
+        self._busy_addr = None
+
+
 class CFSBus:
     """
     One RS-485 chain: up to four CFS boxes daisy-chained behind one USB
@@ -1013,42 +1182,50 @@ class CFSBus:
 
     @classmethod
     def get(cls, reactor: Any, path: str, baud: int, logger: Any,
-            debug: bool = False) -> "CFSBus":
+            debug: bool = False, line: Optional[Any] = None) -> "CFSBus":
         """
         The shared bus for a serial port, created on first use.
 
         :param reactor: Klipper reactor
-        :param path: serial device path
+        :param path: serial device path, or the config section of a shared line
         :param baud: baud rate
         :param logger: AFC logger
         :param debug: log every frame
+        :param line: the `[serial_485]` object that owns the port, None when AFC opens it
         :return CFSBus: the bus for path
         """
         bus = cls._buses.get(path)
         # Klipper builds a new reactor on RESTART; don't reuse a stale bus
         if (bus is None
             or bus.reactor is not reactor):
-            bus = cls(reactor, path, baud, logger, debug)
+            bus = cls(reactor, path, baud, logger, debug, line=line)
             cls._buses[path] = bus
         elif bus.transport.baud != baud:
             error_str = f"serial {path}: every CFS on one chain must use the same baud"
             raise ValueError(error_str)
         return bus
 
-    def __init__(self, reactor: Any, path: str, baud: int, logger: Any, debug: bool) -> None:
+    def __init__(self, reactor: Any, path: str, baud: int, logger: Any, debug: bool,
+                 line: Optional[Any] = None) -> None:
         """
         Create the bus and its transport.
 
         :param reactor: Klipper reactor
-        :param path: serial device path
+        :param path: serial device path, or the config section of a shared line
         :param baud: baud rate
         :param logger: AFC logger
         :param debug: log every frame
+        :param line: the `[serial_485]` object that owns the port, None when AFC opens it
         """
         self.reactor = reactor
         self.logger = logger
-        self.transport = CFSTransport(reactor, path, baud, logger,
-                                      f"CFS bus {path}", debug=debug)
+        self.transport: CFSTransport
+        if line is None:
+            self.transport = CFSTransport(reactor, path, baud, logger,
+                                          f"CFS bus {path}", debug=debug)
+        else:
+            self.transport = CFSSharedTransport(reactor, line, path, baud, logger,
+                                                f"CFS bus {path}", debug=debug)
         self.units: List[Any] = []
 
     def register(self, unit: Any) -> None:
@@ -1293,7 +1470,21 @@ class afcCFS(afcUnit):
 
         :param config: [AFC_CFS] config section
         """
-        self.serial_path = config.get("serial")
+        # serial_485 names a [serial_485 <name>] section that owns the port. Set it in place
+        # of serial on a printer whose CFS shares its RS-485 line with other devices.
+        self.serial_485 = config.get("serial_485", None)
+        self.serial_line: Optional[Any] = None
+        if self.serial_485:
+            self.serial_path = f"serial_485 {self.serial_485}"
+            if config.get("serial", None):
+                msg = "set serial or serial_485, not both"
+                raise config.error(msg)
+            if not config.has_section(self.serial_path):
+                msg = f"serial_485: there is no [{self.serial_path}] section"
+                raise config.error(msg)
+            self.serial_line = self.printer.load_object(config, self.serial_path)
+        else:
+            self.serial_path = config.get("serial")
         self.baud = config.getint("baud", P.DEFAULT_BAUD)
         self.box_addr = config.getint("box_addr", 1, minval=1, maxval=4)
         # 12-byte box ID (24 hex digits, AFC_CFS_STATUS shows it). Needed with
@@ -1413,7 +1604,7 @@ class afcCFS(afcUnit):
         self.cutter_sensor_state = False
         self.cutter_trigger_count = 0
         self.bus = CFSBus.get(self.reactor, self.serial_path, self.baud, self.logger,
-                              debug=self.protocol_debug)
+                              debug=self.protocol_debug, line=self.serial_line)
         self.bus.register(self)
         self.transport = self.bus.transport
         self.transport.resync_timeout = max(self.transport.resync_timeout, self.resync_timeout)

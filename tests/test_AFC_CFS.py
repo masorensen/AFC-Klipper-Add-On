@@ -28,6 +28,7 @@ from extras import AFC_CFS as P
 from extras.temperature_afc import TemperatureAFC
 from extras.AFC_CFS import (
     CFSBus,
+    CFSSharedTransport,
     CFSTrace,
     CFSTransport,
     afcCFS,
@@ -1392,6 +1393,298 @@ UID_B = bytes.fromhex("b0313b4e8411b00645353230")
 UID_C = bytes.fromhex("0123456789abcdef01234567")
 
 
+# CFSSharedTransport
+
+class FakeLine:
+    """
+    Stands in for a `[serial_485]` object. Like the real one it takes a frame without its head
+    and CRC, refuses one that carries them, and returns the reply as the whole wire frame.
+    """
+
+    def __init__(self, reactor=None, connected=True):
+        self.reactor = reactor
+        self.connected = connected
+        self.sent = []
+        self.replies = []
+        self.took = 0.0
+
+    def is_connected(self):
+        return self.connected
+
+    def cmd_send_data_with_response(self, data, timeout=1.0, attempts=1):
+        body = bytes(data)
+        assert body[0] != 0xF7 and len(body) == body[1] + 1
+        self.sent.append((body.hex(), timeout, attempts))
+        if self.reactor is not None:
+            self.reactor.now += self.took
+        item = self.replies.pop(0) if self.replies else None
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def wire(fn, data=b"", status=P.ST_OK, addr=1):
+    """A reply as the line returns it: the whole frame, head and CRC included."""
+    return P.encode_frame(addr, status, fn, data)
+
+
+def make_shared(debug=False, connected=True):
+    reactor = FakeReactor()
+    line = FakeLine(reactor, connected)
+    t = CFSSharedTransport(reactor, line, "serial_485 serial485", 230400, MockLogger(),
+                           "CFS bus x", debug=debug)
+    t.trace = RecTrace()
+    return t
+
+
+class TestCFSSharedTransportInit:
+    def test_fields(self):
+        reactor = FakeReactor()
+        line = FakeLine()
+        logger = MockLogger()
+        t = CFSSharedTransport(reactor, line, "serial_485 a", 230400, logger, "CFS bus a",
+                               debug=True)
+        assert (t.reactor, t.line, t.path, t.baud, t.logger, t.name, t.debug) == (
+            reactor, line, "serial_485 a", 230400, logger, "CFS bus a", True)
+        assert (t.fd, t._busy_addr, t._outstanding, t.last_error) == (None, None, 0, None)
+        assert isinstance(t._mutex, FakeMutex)
+
+    def test_debug_defaults_off(self):
+        t = CFSSharedTransport(FakeReactor(), FakeLine(), "serial_485 a", 230400, MockLogger(),
+                               "CFS bus a")
+        assert t.debug is False
+
+
+class TestCFSSharedTransportIsOpen:
+    def test_line_connected(self):
+        assert make_shared(connected=True).is_open is True
+
+    def test_line_not_connected(self):
+        assert make_shared(connected=False).is_open is False
+
+
+class TestCFSSharedTransportOpen:
+    def test_never_opens_a_port(self):
+        t = make_shared(connected=False)
+        assert t.open() is True
+        assert t.fd is None
+        assert t.reactor.fds == {}
+
+
+class TestCFSSharedTransportClose:
+    def test_forgets_unanswered_requests(self):
+        t = make_shared()
+        t._outstanding = 2
+        t._busy_addr = 3
+        t.close()
+        assert (t._outstanding, t._busy_addr) == (0, None)
+        assert t.line.connected is True
+
+
+class TestCFSSharedTransportExchange:
+    def test_sends_the_frame_without_head_and_crc(self):
+        t = make_shared()
+        t.line.replies = [wire(P.SET_BOX_MODE, b"\x01")]
+        reply = t._exchange(1, P.REQ_STATUS_NORMAL, P.SET_BOX_MODE, b"\x00\x01", 0.8)
+        # f7 | 01 05 ff 04 00 01 | 90 on the wire
+        assert t.line.sent == [("0105ff040001", 0.8, 1)]
+        assert reply == frame(P.SET_BOX_MODE, b"\x01")
+
+    def test_addressing_status_and_broadcast_reply(self):
+        t = make_shared()
+        t.line.replies = [wire(P.CMD_GET_SLAVE_INFO, b"\x00\x00" + UID_A, addr=0)]
+        reply = t._exchange(P.BROADCAST_BOXES, P.REQ_STATUS_ADDRESSING, P.CMD_GET_SLAVE_INFO,
+                            b"\xfe\xfe", 1.5)
+        assert t.line.sent == [("fe0500a1fefe", 1.5, 1)]
+        assert reply == frame(P.CMD_GET_SLAVE_INFO, b"\x00\x00" + UID_A, addr=0)
+
+    def test_error_status_and_bytearray_reply(self):
+        t = make_shared()
+        t.line.replies = [bytearray(wire(P.EXTRUDE_PROCESS, status=P.ST_EXTRUDE_ERR8, addr=2))]
+        reply = t._exchange(2, P.REQ_STATUS_NORMAL, P.EXTRUDE_PROCESS, b"\x01\x05\x00", 30.0)
+        assert reply == frame(P.EXTRUDE_PROCESS, status=P.ST_EXTRUDE_ERR8, addr=2)
+        assert isinstance(reply.data, bytes)
+
+    def test_no_reply(self):
+        t = make_shared()
+        assert t._exchange(1, P.REQ_STATUS_NORMAL, P.GET_BOX_STATE, b"", 1.0) is None
+        assert t.line.sent == [("0103ff0a", 1.0, 1)]
+
+
+class TestCFSSharedTransportRequest:
+    def test_reply(self):
+        t = make_shared()
+        t.line.replies = [wire(P.SET_BOX_MODE, b"\x01")]
+        t.line.took = 0.0125
+        t.last_error = "serial_485 serial485: old"
+        assert t.request(1, P.SET_BOX_MODE, b"\x00\x01", timeout=0.8) == frame(P.SET_BOX_MODE,
+                                                                                b"\x01")
+        assert t.line.sent == [("0105ff040001", 0.8, 1)]
+        assert (t.tx_count, t.rx_count, t.timeouts, t.last_error) == (1, 1, 0, None)
+        assert t.trace.events == [
+            ("tx", {"fn": "SET_BOX_MODE", "addr": 1, "data": "0001", "attempt": 1}),
+            ("rx", {"fn": "SET_BOX_MODE", "addr": 1, "st": "OK", "data": "01", "ms": 12.5})]
+        assert t.logger.messages == []
+
+    def test_status_byte_passed_on(self):
+        t = make_shared()
+        t.request(P.BROADCAST_BOXES, P.CMD_GET_SLAVE_INFO, b"\xfe\xfe",
+                  status=P.REQ_STATUS_ADDRESSING, retries=0)
+        assert t.line.sent == [("fe0500a1fefe", 1.0, 1)]
+
+    def test_quiet_request_not_traced(self):
+        t = make_shared()
+        t.line.replies = [wire(P.GET_BOX_STATE)]
+        assert t.request(1, P.GET_BOX_STATE, quiet=True) == frame(P.GET_BOX_STATE)
+        assert t.trace.events == []
+
+    def test_debug_logs_both_frames(self):
+        t = make_shared(debug=True)
+        t.line.replies = [wire(P.GET_BOX_STATE, b"\x19\x2d")]
+        t.request(1, P.GET_BOX_STATE)
+        assert t.logger.messages == [("debug", "CFS bus x: TX GET_BOX_STATE f70103ff0a5c"),
+                                     ("debug", "CFS bus x: RX GET_BOX_STATE OK 192d")]
+
+    def test_timeout_then_retry_answers(self):
+        t = make_shared()
+        t.line.replies = [None, wire(P.GET_BOX_STATE)]
+        assert t.request(1, P.GET_BOX_STATE, timeout=1.0, retries=1) == frame(P.GET_BOX_STATE)
+        assert (t.tx_count, t.rx_count, t.timeouts) == (2, 1, 1)
+        assert (t._outstanding, t._busy_addr) == (0, None)        # not a motor command
+        assert t.trace.names() == ["tx", "timeout", "tx", "rx"]
+        assert t.trace.events[1] == ("timeout", {"fn": "GET_BOX_STATE", "addr": 1, "data": "",
+                                                 "attempt": 1, "of": 2, "timeout_s": 1.0})
+        assert t.trace.events[2] == ("tx", {"fn": "GET_BOX_STATE", "addr": 1, "data": "",
+                                            "attempt": 2})
+
+    def test_every_attempt_times_out(self):
+        t = make_shared(debug=True)
+        assert t.request(1, P.GET_BOX_STATE, retries=1) is None
+        assert (t.tx_count, t.rx_count, t.timeouts) == (2, 0, 2)
+        assert t.logger.messages == [
+            ("debug", "CFS bus x: TX GET_BOX_STATE f70103ff0a5c"),
+            ("debug", "CFS bus x: timeout GET_BOX_STATE (attempt 1/2)"),
+            ("debug", "CFS bus x: TX GET_BOX_STATE f70103ff0a5c"),
+            ("debug", "CFS bus x: timeout GET_BOX_STATE (attempt 2/2)"),
+        ]
+
+    def test_quiet_timeout_is_still_traced(self):
+        t = make_shared()
+        assert t.request(1, P.GET_BOX_STATE, retries=0, quiet=True) is None
+        assert t.trace.names() == ["timeout"]
+        assert t.logger.messages == []
+
+    def test_motor_timeout_marks_the_box_busy(self):
+        t = make_shared()
+        assert t.request(2, P.SET_PRE_LOADING, b"\x01\x02", retries=0, motor=True) is None
+        assert (t._outstanding, t._busy_addr) == (1, 2)
+
+    def test_waits_for_a_busy_box_first(self):
+        t = make_shared()
+        t._outstanding = 1
+        waited = []
+        t._wait_for_late_replies = lambda: waited.append(list(t.line.sent))
+        t.line.replies = [wire(P.GET_BOX_STATE)]
+        t.request(1, P.GET_BOX_STATE)
+        assert waited == [[]]                     # before anything was sent
+
+    def test_line_refuses_then_retry_answers(self):
+        t = make_shared()
+        t.line.replies = [RuntimeError("serial485 transport disconnected"),
+                          wire(P.GET_BOX_STATE)]
+        assert t.request(1, P.GET_BOX_STATE, retries=1) == frame(P.GET_BOX_STATE)
+        assert t.trace.events[1] == ("tx_failed", {
+            "fn": "GET_BOX_STATE",
+            "error": "serial_485 serial485: serial485 transport disconnected"})
+        assert (t.tx_count, t.timeouts, t.last_error) == (1, 0, None)
+
+    def test_line_refuses_every_attempt(self):
+        t = make_shared()
+        t.line.replies = [RuntimeError("serial485 bus is still held by the motor updater")]
+        assert t.request(1, P.GET_BOX_STATE, retries=0) is None
+        assert t.last_error == ("serial_485 serial485: serial485 bus is still held by the "
+                                "motor updater")
+        assert (t.tx_count, t.timeouts, t._outstanding) == (0, 0, 0)
+        assert t.trace.names() == ["tx", "tx_failed"]
+        assert t.logger.messages == []
+
+    def test_holds_the_mutex(self):
+        t = make_shared()
+        seen = []
+        real = t.line.cmd_send_data_with_response
+
+        def send(data, timeout=1.0, attempts=1):
+            seen.append(t.busy)
+            return real(data, timeout, attempts)
+        t.line.cmd_send_data_with_response = send
+        t.request(1, P.GET_BOX_STATE, retries=0)
+        assert seen == [True]
+        assert t.busy is False
+
+
+class TestCFSSharedTransportWaitForLateReplies:
+    def _busy(self, addr=2, outstanding=1, resync=5.0):
+        t = make_shared()
+        t._outstanding = outstanding
+        t._busy_addr = addr
+        t.resync_timeout = resync
+        return t
+
+    def test_probes_until_the_box_answers(self):
+        t = self._busy()
+        t.line.took = 0.5
+        t.line.replies = [None, None, wire(P.GET_BOX_STATE, addr=2)]
+        t._wait_for_late_replies()
+        # A status query to the busy box, never the motor command again
+        assert t.line.sent == [("0203ff0a", 1.0, 1)] * 3
+        assert (t._outstanding, t._busy_addr) == (0, None)
+        assert t.trace.events == [("resync", {"waited_s": 1.5, "late_replies": 1})]
+        assert t.logger.messages == []
+        assert (t.tx_count, t.rx_count, t.timeouts) == (0, 0, 0)
+
+    def test_box_never_answers(self):
+        t = self._busy(outstanding=2, resync=2.5)
+        t.line.took = 1.0
+        t._wait_for_late_replies()
+        assert len(t.line.sent) == 3              # 2.5 s of 1 s probes, rounded up
+        assert (t._outstanding, t._busy_addr) == (0, None)
+        assert t.trace.events == [("resync_gave_up", {"waited_s": 3.0, "still_outstanding": 2})]
+        assert t.logger.messages == [
+            ("warning", "CFS bus x: box never answered 2 request(s); continuing")]
+
+    def test_line_refuses_the_probe(self):
+        t = self._busy()
+        t.line.replies = [RuntimeError("serial485 transport disconnected"),
+                          wire(P.GET_BOX_STATE, addr=2)]
+        t._wait_for_late_replies()
+        assert len(t.line.sent) == 1              # gave up, the answer was never asked for
+        assert t.last_error == "serial_485 serial485: serial485 transport disconnected"
+        assert (t._outstanding, t._busy_addr) == (0, None)
+        assert t.trace.events == [("resync_gave_up", {"waited_s": 0.0, "still_outstanding": 1})]
+        assert t.logger.messages == [
+            ("warning", "CFS bus x: box never answered 1 request(s); continuing")]
+
+    def test_no_busy_box_recorded(self):
+        t = self._busy(addr=None)
+        t.line.replies = [wire(P.GET_BOX_STATE)]
+        t._wait_for_late_replies()
+        assert t.line.sent == []
+        assert t._outstanding == 0
+        assert t.trace.names() == ["resync_gave_up"]
+
+    def test_next_request_follows_the_resync(self):
+        t = make_shared()
+        t.line.replies = [None, None, wire(P.GET_BOX_STATE, addr=2),
+                          wire(P.RETRUDE_PROCESS, addr=2)]
+        assert t.request(2, P.EXTRUDE_PROCESS, b"\x01\x05\x00", timeout=30.0, retries=0,
+                         motor=True) is None
+        assert t.request(2, P.RETRUDE_PROCESS, b"\x01\x00", retries=0) == frame(
+            P.RETRUDE_PROCESS, addr=2)
+        assert [s[0] for s in t.line.sent] == ["0206ff10010500", "0203ff0a", "0203ff0a",
+                                               "0205ff110100"]
+        assert t.trace.names() == ["tx", "timeout", "resync", "tx", "rx"]
+
+
 @pytest.fixture(autouse=True)
 def _fresh_buses():
     reset_buses()
@@ -1432,6 +1725,16 @@ class TestCFSBusGet:
         bus = CFSBus.get(FakeReactor(), "/dev/a", 230400, MockLogger(), debug=True)
         assert bus.transport.debug is True
 
+    def test_port_of_its_own_by_default(self):
+        bus = CFSBus.get(FakeReactor(), "/dev/a", 230400, MockLogger())
+        assert type(bus.transport) is CFSTransport
+
+    def test_line_passed_to_transport(self):
+        line = FakeLine()
+        bus = CFSBus.get(FakeReactor(), "serial_485 a", 230400, MockLogger(), line=line)
+        assert type(bus.transport) is CFSSharedTransport
+        assert bus.transport.line is line
+
 
 class TestCFSBusInit:
     def test_fields(self):
@@ -1440,6 +1743,17 @@ class TestCFSBusInit:
         bus = CFSBus(reactor, "/dev/a", 230400, logger, False)
         assert (bus.reactor, bus.logger, bus.units) == (reactor, logger, [])
         assert (bus.transport.baud, bus.transport.debug) == (230400, False)
+        assert type(bus.transport) is CFSTransport
+
+    def test_shared_line(self):
+        reactor = FakeReactor()
+        line = FakeLine()
+        logger = MockLogger()
+        bus = CFSBus(reactor, "serial_485 a", 230400, logger, True, line=line)
+        t = bus.transport
+        assert type(t) is CFSSharedTransport
+        assert (t.reactor, t.line, t.path, t.baud, t.logger, t.name, t.debug) == (
+            reactor, line, "serial_485 a", 230400, logger, "CFS bus serial_485 a", True)
 
 
 class TestCFSBusRegister:
@@ -1753,7 +2067,8 @@ class TestAfcCFSLoadCfsConfig:
     def test_defaults(self):
         unit = make_unit()
         expected = {
-            "serial_path": SERIAL, "baud": 230400, "box_addr": 1, "box_uid": None,
+            "serial_path": SERIAL, "serial_485": None, "serial_line": None, "baud": 230400,
+            "box_addr": 1, "box_uid": None,
             "poll_interval": 1.0, "heartbeat_interval": 1.5, "heartbeat_interval_printing": 10.0,
             "request_timeout": 0.8, "stage_timeout": 30.0, "checkin_timeout": 5.0,
             "resync_timeout": 60.0, "offline_after": 3, "reconnect_interval": 5.0,
@@ -1771,6 +2086,37 @@ class TestAfcCFSLoadCfsConfig:
             "rfid_startup_delay": 15.0, "rfid_materials": {},
         }
         assert {k: getattr(unit, k) for k in expected} == expected
+
+    def _shared(self, values=None, sections=("serial_485 serial485",)):
+        printer = make_printer()
+        line = FakeLine()
+        printer._objects["serial_485 serial485"] = line
+        opts = {"serial": None, "serial_485": "serial485"}
+        opts.update(values or {})
+        return make_unit(values=opts, printer=printer, sections=list(sections)), line
+
+    def test_serial_485_names_the_line(self):
+        unit, line = self._shared()
+        assert (unit.serial_485, unit.serial_path) == ("serial485", "serial_485 serial485")
+        assert unit.serial_line is line
+
+    def test_serial_485_and_serial_both_set(self):
+        with pytest.raises(Exception) as e:
+            self._shared(values={"serial": SERIAL})
+        assert str(e.value) == "set serial or serial_485, not both"
+
+    def test_serial_485_section_missing(self):
+        with pytest.raises(Exception) as e:
+            self._shared(sections=("serial_485 other",))
+        assert str(e.value) == "serial_485: there is no [serial_485 serial485] section"
+
+    def test_serial_required_without_serial_485(self):
+        printer = make_printer()
+        config = CfsConfig(name="AFC_CFS CFS_1", printer=printer,
+                           values={"serial_485": "", "hub": "CFS_1", "extruder": "extruder"})
+        with pytest.raises(Exception) as e:
+            afcCFS(config)
+        assert str(e.value) == "Option 'serial' in section 'Test' must be specified"
 
     def test_uid_with_separators_and_case(self):
         unit = make_unit(values={"box_uid": "67:91:3B:48 24:22:B0:02 36:35:34:34"})
@@ -1818,6 +2164,22 @@ class TestAfcCFSInitCfsRuntime:
             "_rfid_startup_queued": False, "_traced_mask": None, "_traced_print_state": None}
         assert (unit.present_last, unit.load_reports) == ({}, {})
         assert (unit.lane_tags, unit._rfid_queue) == ({}, {})
+
+    def test_port_of_its_own(self):
+        unit = make_unit()
+        assert type(unit.transport) is CFSTransport
+        assert unit.transport.path == SERIAL
+
+    def test_shared_line(self):
+        printer = make_printer()
+        line = FakeLine()
+        printer._objects["serial_485 serial485"] = line
+        unit = make_unit(values={"serial": None, "serial_485": "serial485"}, printer=printer,
+                         sections=["serial_485 serial485"])
+        assert type(unit.transport) is CFSSharedTransport
+        assert unit.transport.line is line
+        assert unit.transport.name == "CFS bus serial_485 serial485"
+        assert unit.transport.resync_timeout == 60.0
 
     def test_resync_timeout_raised_to_the_units(self):
         assert make_unit().transport.resync_timeout == 60.0
