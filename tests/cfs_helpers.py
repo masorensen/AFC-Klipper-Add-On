@@ -329,10 +329,15 @@ class CfsConfig(MockConfig):
     """MockConfig that also lists [AFC_lane] sections (the CFS registers lane commands from them)."""
 
     def __init__(self, *args: Any, lane_units: Optional[Dict[str, str]] = None,
-                 cfs_units: Optional[List[str]] = None, **kwargs: Any) -> None:
+                 cfs_units: Optional[List[str]] = None,
+                 sections: Optional[List[str]] = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        self._sections = sections or []
         self._lane_units = lane_units or {}
         self._cfs_units = cfs_units or [self._name.split()[-1]]   # this unit alone by default
+
+    def has_section(self, section: str) -> bool:
+        return section in self._sections
 
     def get_prefix_sections(self, prefix: str) -> List[MockConfig]:
         if prefix == "AFC_CFS ":
@@ -346,7 +351,8 @@ class CfsConfig(MockConfig):
 
 def make_unit(name: str = "CFS_1", values: Optional[Dict[str, Any]] = None,
               printer: Optional[MockPrinter] = None,
-              box: Optional[ScriptedBox] = None) -> afcCFS:
+              box: Optional[ScriptedBox] = None,
+              sections: Optional[List[str]] = None) -> afcCFS:
     """
     Build an afcCFS through its real __init__ and attach a ScriptedBox.
 
@@ -354,13 +360,15 @@ def make_unit(name: str = "CFS_1", values: Optional[Dict[str, Any]] = None,
     :param values: [AFC_CFS] options over serial, hub and extruder defaults
     :param printer: shared printer (several units on one chain), built when None
     :param box: the scripted box; a new one when None (unit.box)
+    :param sections: other config sections that exist, by name
     :return afcCFS: the unit
     """
     printer = printer or make_printer()
     printer._objects.setdefault(f"AFC_hub {name}", CfsHub(name))
     opts: Dict[str, Any] = {"serial": SERIAL, "hub": name, "extruder": "extruder"}
     opts.update(values or {})
-    unit = afcCFS(CfsConfig(name=f"AFC_CFS {name}", printer=printer, values=opts))
+    unit = afcCFS(CfsConfig(name=f"AFC_CFS {name}", printer=printer, values=opts,
+                            sections=sections))
     unit.box = box or ScriptedBox()
     unit.transport.request = unit.box.request
     printer._objects[f"AFC_CFS {name}"] = unit
