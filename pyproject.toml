@@ -84,3 +84,15 @@ docstring-code-format = false
 # This only has an effect when the `docstring-code-format` setting is
 # enabled.
 docstring-code-line-length = "dynamic"
+
+# Type checking: `ty check --baseline ty-baseline.json`. The baseline holds the findings that were
+# already there, so the command fails only on a new one. After a merge from upstream changes
+# them, record them again with `ty check --baseline ty-baseline.json --update-baseline`.
+[tool.ty.src]
+include = ["extras", "installer"]
+
+[tool.ty.environment]
+python-version = "3.8"
+# klipper_stubs/ covers the Klipper classes and methods that extras/*.py references. It is
+# always present, unlike klipper/klippy, an optional local checkout that CI does not have.
+extra-paths = ["klipper_stubs"]

@@ -36,7 +36,7 @@
    type). This applies to actual code (`extras/*.py` and similar); unit test
    methods may be annotated too, but it's optional there, not required.
    Local variables and attributes only need an explicit annotation when a
-   linter/type checker (e.g. mypy) can't infer the type on its own — for
+   linter/type checker (e.g. ty) can't infer the type on its own — for
    example an attribute first assigned `None` and later assigned a concrete
    type elsewhere, or an empty `{}`/`[]` whose element type isn't obvious
    from that line alone.
